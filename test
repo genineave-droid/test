@@ -1,0 +1,1737 @@
+# Student Mix Financial Modeling Shiny App
+# Assumes all data from the main processing script is loaded in the environment
+# setwd("C:/Users/Zhengyuan.Zhang/Nous Group/MSH199 Future Student Profile - General/E. Research and analysis/the one model to rule them all (this is acutally the one I swear)/app")
+# #
+# rsconnect::deployApp(
+#   appFiles = c("app.R", "final_data_scaled.csv"),  # or whatever files you need
+#   appName = "student-mix-dashboard"
+# )
+# # 
+
+# Load required libraries
+library(shiny)
+library(DT)
+library(plotly)
+library(dplyr)
+library(stringr)
+library(purrr)
+library(ggplot2)
+library(tidyr)
+library(openxlsx)
+
+# Load data
+final_data_scaled <- read.csv("final_data_scaled.csv")
+
+# Constants
+GROWTH_YEARS <- 9  # 2023 to 2032
+FEE_YEARS <- 7     # Fee adjustment period
+
+# Helper function to apply cost adjustments
+calculate_adjusted_costs <- function(original_costs, cost_cagr, cost_reduction) {
+  growth_factor <- (1 + cost_cagr/100)^GROWTH_YEARS
+  reduction_factor <- (1 - cost_reduction/100)
+  
+  original_costs * growth_factor * reduction_factor
+}
+
+# Helper function to apply fee adjustments  
+calculate_adjusted_fees <- function(original_fees, fund_source_cat, student_demand_cat, 
+                                    csp_cagr, standard_increases, high_demand_increases, 
+                                    high_demand_toggle) {
+  
+  if (fund_source_cat == "CSP") {
+    return(original_fees * (1 + csp_cagr/100)^FEE_YEARS)
+  }
+  
+  # Calculate total increases for non-CSP
+  total_increases <- if (high_demand_toggle && student_demand_cat == "High") {
+    standard_increases + high_demand_increases
+  } else {
+    standard_increases
+  }
+  
+  # Apply cumulative increases
+  cumulative_factor <- prod(1 + total_increases/100)
+  original_fees * cumulative_factor
+}
+
+# Helper function to check eligibility criteria
+check_eligibility <- function(student_demand_cat, industry_demand_cat, margin_status,
+                              student_demand_req, industry_demand_req, margin_req) {
+  
+  meets_student_demand <- switch(student_demand_req,
+                                 "High" = student_demand_cat == "High",
+                                 "Medium/High" = student_demand_cat %in% c("Medium", "High"),
+                                 FALSE
+  )
+  
+  meets_industry_demand <- switch(industry_demand_req,
+                                  "High" = industry_demand_cat == "High", 
+                                  "Medium/High" = industry_demand_cat %in% c("Medium", "High"),
+                                  "NA" = FALSE,
+                                  FALSE
+  )
+  
+  meets_margin <- switch(margin_req,
+                         "High" = margin_status == TRUE,
+                         "Medium/High" = TRUE,
+                         FALSE
+  )
+  
+  # OR condition for demand, AND condition for margin
+  (meets_student_demand | meets_industry_demand) & meets_margin
+}
+
+# Helper function to distribute pools to eligible courses
+distribute_pools <- function(courses_data, distribution_pools) {
+  
+  # Get groups with eligible courses
+  groups_with_eligible <- courses_data %>%
+    filter(eligible_for_distribution) %>%
+    distinct(gbl_course_family, fund_source_category)
+  
+  # Distribute to eligible courses (proportionally by 2025 EFTSL)
+  eligible_distribution <- courses_data %>%
+    filter(eligible_for_distribution) %>%
+    semi_join(groups_with_eligible, by = c("gbl_course_family", "fund_source_category")) %>%
+    group_by(gbl_course_family, fund_source_category) %>%
+    mutate(
+      total_eligible_eftsl = sum(a100, na.rm = TRUE),
+      proportion_weight = if_else(total_eligible_eftsl > 0, a100 / total_eligible_eftsl, 0)
+    ) %>%
+    ungroup() %>%
+    left_join(distribution_pools, by = c("gbl_course_family", "fund_source_category")) %>%
+    mutate(
+      additional_eftsl = if_else(!is.na(pool_to_distribute) & pool_to_distribute > 0,
+                                 pool_to_distribute * proportion_weight, 0)
+    ) %>%
+    select(original_row_id, additional_eftsl)
+  
+  # Distribute equally in groups without eligible courses  
+  ineligible_distribution <- courses_data %>%
+    anti_join(groups_with_eligible, by = c("gbl_course_family", "fund_source_category")) %>%
+    left_join(distribution_pools, by = c("gbl_course_family", "fund_source_category")) %>%
+    filter(!is.na(pool_to_distribute), pool_to_distribute > 0) %>%
+    group_by(gbl_course_family, fund_source_category) %>%
+    mutate(additional_eftsl = pool_to_distribute / n()) %>%
+    ungroup() %>%
+    select(original_row_id, additional_eftsl)
+  
+  bind_rows(eligible_distribution, ineligible_distribution)
+}
+
+# Main function to apply growth lever
+apply_growth_lever <- function(data, fixed_growth_rate, student_demand_req, 
+                               industry_demand_req, margin_req) {
+  
+  # Separate normal courses from government-mandated/discontinued
+  normal_courses <- data %>%
+    filter(!quota_status %in% c("Government-mandated", "Discontinued")) %>%
+    mutate(original_row_id = row_number())
+  
+  govt_and_discontinued <- data %>%
+    filter(quota_status %in% c("Government-mandated", "Discontinued"))
+  
+  # Calculate intermediate EFTSL values
+  step2_data <- normal_courses %>%
+    mutate(
+      eftsl_difference = a100_2032_scaled - a100,
+      intermediate_eftsl = a100 + (eftsl_difference * fixed_growth_rate / 100)
+    )
+  
+  # Calculate distribution pools by fund source x course family
+  distribution_pools <- step2_data %>%
+    group_by(gbl_course_family, fund_source_category) %>%
+    summarise(
+      pool_to_distribute = sum(a100_2032_scaled - intermediate_eftsl, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  # Check eligibility and add weights
+  courses_with_eligibility <- step2_data %>%
+    mutate(
+      eligible_for_distribution = check_eligibility(
+        student_demand_category, industry_demand_category, dynamic_high_margin,
+        student_demand_req, industry_demand_req, margin_req
+      )
+    )
+  
+  # Distribute additional EFTSL
+  additional_eftsl <- distribute_pools(courses_with_eligibility, distribution_pools)
+  
+  # Calculate final results
+  final_normal_courses <- courses_with_eligibility %>%
+    left_join(additional_eftsl, by = "original_row_id") %>%
+    mutate(
+      additional_eftsl = coalesce(additional_eftsl, 0),
+      final_eftsl_2032 = intermediate_eftsl + additional_eftsl
+    ) %>%
+    select(-eftsl_difference, -intermediate_eftsl, -eligible_for_distribution, 
+           -additional_eftsl, -original_row_id)
+  
+  # Combine with unchanged government/discontinued courses
+  bind_rows(
+    final_normal_courses,
+    govt_and_discontinued %>% mutate(final_eftsl_2032 = a100_2032_scaled)
+  )
+}
+# UI Helper Functions
+create_section_header <- function(title, color) {
+  h4(title, style = paste0("color: #2c3e50; border-bottom: 2px solid ", color, "; padding-bottom: 5px;"))
+}
+
+create_growth_rate_inputs <- function(prefix, title, values) {
+  list(
+    h6(title),
+    fluidRow(
+      column(6, numericInput(paste0(prefix, "_ug_growth"), "UG", value = values[1], min = -50, max = 100, step = 1)),
+      column(6, numericInput(paste0(prefix, "_pg_growth"), "PG", value = values[2], min = -50, max = 100, step = 1))
+    )
+  )
+}
+
+# Server Helper Functions
+get_fee_increases <- function(input, type = "standard") {
+  if (type == "standard") {
+    return(c(input$std_yr1, input$std_yr2, input$std_yr3, input$std_yr4, 
+             input$std_yr5, input$std_yr6, input$std_yr7))
+  } else {
+    return(c(input$high_yr1, input$high_yr2, input$high_yr3, input$high_yr4,
+             input$high_yr5, input$high_yr6, input$high_yr7))
+  }
+}
+
+get_growth_rates <- function(input) {
+  list(
+    csp = c(ug = input$csp_ug_cagr, pg = input$csp_pg_cagr),
+    intl = c(ug = input$intl_ug_cagr, pg = input$intl_pg_cagr),
+    dom = c(ug = input$dom_ug_cagr, pg = input$dom_pg_cagr)
+  )
+}
+
+calculate_dynamic_margins <- function(data, input) {
+  standard_increases <- get_fee_increases(input, "standard")
+  high_demand_increases <- get_fee_increases(input, "high")
+  
+  data_with_margins <- data %>%
+    mutate(
+      dynamic_cost_2032 = calculate_adjusted_costs(cost_per_eftsl, input$cost_cagr, input$cost_reduction)
+    ) %>%
+    rowwise() %>%
+    mutate(
+      dynamic_fee_2032 = calculate_adjusted_fees(
+        fee_rate_per_eftsl, fund_source_category, student_demand_category,
+        input$csp_cagr, standard_increases, high_demand_increases, 
+        input$high_demand_toggle
+      )
+    ) %>%
+    ungroup() %>%
+    mutate(dynamic_margin_per_eftsl = dynamic_fee_2032 - dynamic_cost_2032)
+  
+  # Calculate margin percentiles and add high margin flag
+  margin_percentiles <- data_with_margins %>%
+    filter(!is.na(dynamic_fee_2032) & !is.na(dynamic_cost_2032)) %>%
+    group_by(fund_source_category) %>%
+    summarise(margin_67th_percentile = quantile(dynamic_margin_per_eftsl, 0.67, na.rm = TRUE),
+              .groups = "drop")
+  
+  data_with_margins %>%
+    left_join(margin_percentiles, by = "fund_source_category") %>%
+    mutate(
+      dynamic_high_margin = case_when(
+        is.na(dynamic_margin_per_eftsl) | is.na(margin_67th_percentile) ~ FALSE,
+        dynamic_margin_per_eftsl >= margin_67th_percentile ~ TRUE,
+        TRUE ~ FALSE
+      )
+    ) %>%
+    select(-margin_67th_percentile)
+}
+
+apply_growth_strategy <- function(data, input) {
+  if (!input$growth_toggle) return(data)
+  
+  data_after_growth <- apply_growth_lever(
+    data, input$fixed_growth_rate, input$student_demand_req,
+    input$industry_demand_req, input$margin_req
+  )
+  
+  data_after_growth %>%
+    mutate(a100_2032_scaled = final_eftsl_2032) %>%
+    select(-final_eftsl_2032)
+}
+
+apply_financial_adjustments <- function(data, input) {
+  standard_increases <- get_fee_increases(input, "standard")
+  high_demand_increases <- get_fee_increases(input, "high")
+  
+  data %>%
+    mutate(
+      baseline_cost_per_eftsl = cost_per_eftsl * (1 + input$cost_cagr/100)^2 * (1 - input$cost_reduction/100),
+      adjusted_cost_per_eftsl = calculate_adjusted_costs(cost_per_eftsl, input$cost_cagr, input$cost_reduction),
+      
+      # 2025 baseline financials
+      baseline_total_cost = baseline_cost_per_eftsl * a100,
+      baseline_total_revenue = fee_rate_per_eftsl * a100,
+      baseline_margin = baseline_total_revenue - baseline_total_cost,
+      baseline_margin_percent = ifelse(baseline_total_revenue > 0, 
+                                       (baseline_margin / baseline_total_revenue) * 100, 0)
+    ) %>%
+    rowwise() %>%
+    mutate(
+      adjusted_fee_per_eftsl = calculate_adjusted_fees(
+        fee_rate_per_eftsl, fund_source_category, student_demand_category,
+        input$csp_cagr, standard_increases, high_demand_increases, 
+        input$high_demand_toggle
+      )
+    ) %>%
+    ungroup() %>%
+    mutate(
+      projected_total_cost = adjusted_cost_per_eftsl * a100_2032_scaled,
+      projected_total_revenue = adjusted_fee_per_eftsl * a100_2032_scaled,
+      projected_margin = projected_total_revenue - projected_total_cost,
+      projected_margin_percent = ifelse(projected_total_revenue > 0, 
+                                        (projected_margin / projected_total_revenue) * 100, 0)
+    )
+}
+
+distribute_additional_students <- function(data, input, student_type) {
+  if (student_type == "equity" && !input$equity_toggle) return(data)
+  if (student_type == "exemption" && !input$exemption_toggle) return(data)
+  
+  if (student_type == "equity") {
+    return(distribute_equity_students(data, input))
+  } else if (student_type == "exemption") {
+    return(distribute_exemption_students(data, input))
+  }
+  
+  return(data)
+}
+
+distribute_equity_students <- function(data, input) {
+  # Find eligible UG CSP courses
+  ug_csp_courses <- data %>%
+    filter(gbl_course_family == "UNDERGRADUATE" & 
+             fund_source_category == "CSP" &
+             !quota_status %in% c("Government-mandated", "Discontinued"))
+  
+  if (nrow(ug_csp_courses) == 0) return(data)
+  
+  total_ug_csp_eftsl <- sum(ug_csp_courses$a100_2032_scaled, na.rm = TRUE)
+  if (total_ug_csp_eftsl == 0) return(data)
+  
+  data %>%
+    mutate(
+      equity_additional_eftsl = ifelse(
+        gbl_course_family == "UNDERGRADUATE" & 
+          fund_source_category == "CSP" &
+          !quota_status %in% c("Government-mandated", "Discontinued"),
+        (a100_2032_scaled / total_ug_csp_eftsl) * input$equity_students,
+        0
+      ),
+      a100_2032_scaled = a100_2032_scaled + equity_additional_eftsl,
+      equity_adjusted_cost = ifelse(
+        gbl_course_family == "UNDERGRADUATE" & 
+          fund_source_category == "CSP" &
+          !quota_status %in% c("Government-mandated", "Discontinued"),
+        (adjusted_cost_per_eftsl * (a100_2032_scaled - equity_additional_eftsl)) + 
+          (adjusted_cost_per_eftsl * (1 + input$equity_additional_cost/100) * equity_additional_eftsl),
+        adjusted_cost_per_eftsl * a100_2032_scaled
+      ),
+      projected_total_cost = equity_adjusted_cost,
+      projected_total_revenue = adjusted_fee_per_eftsl * a100_2032_scaled,
+      projected_margin = projected_total_revenue - projected_total_cost,
+      projected_margin_percent = ifelse(projected_total_revenue > 0, 
+                                        (projected_margin / projected_total_revenue) * 100, 0)
+    ) %>%
+    select(-equity_additional_eftsl, -equity_adjusted_cost)
+}
+
+distribute_exemption_students <- function(data, input) {
+  total_exemption <- input$exemption_ug + input$exemption_pg
+  if (total_exemption == 0) return(data)
+  
+  # Distribute UG exemption students
+  if (input$exemption_ug > 0) {
+    data <- distribute_exemption_by_level(data, input$exemption_ug, "UNDERGRADUATE")
+  }
+  
+  # Distribute PG exemption students  
+  if (input$exemption_pg > 0) {
+    data <- distribute_exemption_by_level(data, input$exemption_pg, "POSTGRADUATE")
+  }
+  
+  # Recalculate financials for INTL_AUS courses
+  data %>%
+    mutate(
+      projected_total_cost = ifelse(fund_source_category == "INTL_AUS",
+                                    adjusted_cost_per_eftsl * a100_2032_scaled,
+                                    projected_total_cost),
+      projected_total_revenue = ifelse(fund_source_category == "INTL_AUS",
+                                       adjusted_fee_per_eftsl * a100_2032_scaled,
+                                       projected_total_revenue),
+      projected_margin = projected_total_revenue - projected_total_cost,
+      projected_margin_percent = ifelse(projected_total_revenue > 0, 
+                                        (projected_margin / projected_total_revenue) * 100, 0)
+    )
+}
+
+distribute_exemption_by_level <- function(data, students, level) {
+  eligible_courses <- data %>%
+    filter(gbl_course_family == level & 
+             fund_source_category == "INTL_AUS" &
+             !quota_status %in% c("Government-mandated", "Discontinued"))
+  
+  if (nrow(eligible_courses) == 0) return(data)
+  
+  total_eftsl <- sum(eligible_courses$a100_2032_scaled, na.rm = TRUE)
+  if (total_eftsl == 0) return(data)
+  
+  temp_col <- paste0("exemption_", tolower(substring(level, 1, 2)), "_additional")
+  
+  data %>%
+    mutate(
+      !!temp_col := ifelse(
+        gbl_course_family == level & 
+          fund_source_category == "INTL_AUS" &
+          !quota_status %in% c("Government-mandated", "Discontinued"),
+        (a100_2032_scaled / total_eftsl) * students,
+        0
+      ),
+      a100_2032_scaled = a100_2032_scaled + !!sym(temp_col)
+    ) %>%
+    select(-!!sym(temp_col))
+}
+
+apply_organic_growth_rates <- function(data, input) {
+  growth_rates <- get_growth_rates(input)
+  
+  if (!input$organic_growth_toggle || 
+      any(sapply(growth_rates, function(x) any(is.null(x))))) {
+    return(data %>% mutate(organic_eftsl_2032 = a100_2032_scaled))
+  }
+  
+  data %>%
+    mutate(
+      organic_eftsl_2032 = case_when(
+        quota_status %in% c("Government-mandated", "Discontinued") ~ a100,
+        fund_source_category == "CSP" & str_detect(gbl_course_family, "UNDERGRADUATE") ~ 
+          a100 * (1 + growth_rates$csp["ug"]/100)^7,
+        fund_source_category == "CSP" & str_detect(gbl_course_family, "POSTGRADUATE") ~ 
+          a100 * (1 + growth_rates$csp["pg"]/100)^7,
+        fund_source_category %in% c("INTL_AUS", "INTL_OS") & str_detect(gbl_course_family, "UNDERGRADUATE") ~ 
+          a100 * (1 + growth_rates$intl["ug"]/100)^7,
+        fund_source_category %in% c("INTL_AUS", "INTL_OS") & str_detect(gbl_course_family, "POSTGRADUATE") ~ 
+          a100 * (1 + growth_rates$intl["pg"]/100)^7,
+        fund_source_category == "DOM_FEE_GPG" & str_detect(gbl_course_family, "UNDERGRADUATE") ~ 
+          a100 * (1 + growth_rates$dom["ug"]/100)^7,
+        fund_source_category == "DOM_FEE_GPG" & str_detect(gbl_course_family, "POSTGRADUATE") ~ 
+          a100 * (1 + growth_rates$dom["pg"]/100)^7,
+        TRUE ~ a100
+      )
+    )
+}
+
+create_yearly_inputs <- function(prefix, title, values, columns = 2) {
+  inputs <- list(h6(title))
+  
+  if (columns == 2) {
+    for (i in seq(1, length(values)-1, 2)) {
+      inputs <- append(inputs, list(
+        fluidRow(
+          column(6, numericInput(paste0(prefix, "_yr", i), paste("Yr", i), 
+                                 value = values[i], min = 0, max = 20, step = 0.1)),
+          if (i+1 <= length(values)) {
+            column(6, numericInput(paste0(prefix, "_yr", i+1), paste("Yr", i+1), 
+                                   value = values[i+1], min = 0, max = 20, step = 0.1))
+          }
+        )
+      ))
+    }
+    # Handle odd number of inputs
+    if (length(values) %% 2 == 1) {
+      last_year <- length(values)
+      inputs <- append(inputs, list(
+        numericInput(paste0(prefix, "_yr", last_year), paste("Year", last_year), 
+                     value = values[last_year], min = 0, max = 20, step = 0.1)
+      ))
+    }
+  }
+  
+  inputs
+}
+
+create_filter_row <- function(filters) {
+  fluidRow(
+    lapply(seq_along(filters), function(i) {
+      filter <- filters[[i]]
+      column(filter$width, 
+             selectInput(filter$id, filter$label, 
+                         choices = filter$choices, selected = filter$selected))
+    })
+  )
+}
+
+# Output Helper Functions
+apply_filters <- function(data, filters) {
+  for (filter_name in names(filters)) {
+    filter_value <- filters[[filter_name]]
+    if (!is.null(filter_value) && filter_value != "ALL") {
+      # Map filter names to column names
+      column_map <- list(
+        "financial_faculty_filter" = "gbl_managing_degree_faculty",
+        "financial_teaching_filter" = "lu_teaching_faculty", 
+        "financial_course_family_filter" = "gbl_course_family",
+        "financial_mnhs_managed_filter" = "mnhs_subfaculty_managed",
+        "financial_mnhs_taught_filter" = "mnhs_subfaculty_taught",
+        "lever_faculty_filter" = "gbl_managing_degree_faculty"
+      )
+      
+      column_name <- column_map[[filter_name]]
+      if (!is.null(column_name) && column_name %in% names(data)) {
+        data <- data %>% filter(!!sym(column_name) == filter_value)
+      }
+    }
+  }
+  return(data)
+}
+
+update_filter_choices <- function(session, data, filter_configs) {
+  for (config in filter_configs) {
+    if (config$column %in% names(data)) {
+      values <- sort(unique(data[[config$column]][!is.na(data[[config$column]])]))
+      choices <- c(config$all_option, setNames(values, values))
+      updateSelectInput(session, config$id, choices = choices)
+    }
+  }
+}
+
+calculate_organic_eftsl <- function(data, input) {
+  if (input$organic_growth_toggle) {
+    return(apply_organic_growth_rates(data, input)$organic_eftsl_2032)
+  } else {
+    # Match with original data for organic values
+    sapply(1:nrow(data), function(i) {
+      original_row <- final_data_scaled[
+        final_data_scaled$gbl_course == data$gbl_course[i] & 
+          final_data_scaled$fund_source_category == data$fund_source_category[i] &
+          abs(final_data_scaled$a100 - data$a100[i]) < 0.01,
+      ]
+      if(nrow(original_row) > 0) {
+        original_row$a100_2032_scaled[1]
+      } else {
+        data$a100_2032_scaled[i]
+      }
+    })
+  }
+}
+
+create_summary_row <- function(data, period_name, eftsl_col, revenue_col, cost_col, margin_col) {
+  total_eftsl <- sum(data[[eftsl_col]], na.rm = TRUE)
+  total_revenue <- sum(data[[revenue_col]], na.rm = TRUE)
+  total_cost <- sum(data[[cost_col]], na.rm = TRUE)
+  total_margin <- sum(data[[margin_col]], na.rm = TRUE)
+  
+  tibble(
+    Period = period_name,
+    `Total EFTSL` = round(total_eftsl, 1),
+    `Total Revenue ($M)` = round(total_revenue / 1000000, 2),
+    `Total Cost ($M)` = round(total_cost / 1000000, 2),
+    `Net Margin ($M)` = round(total_margin / 1000000, 2),
+    `Margin %` = round(total_margin / total_revenue * 100, 1),
+    `Avg Fee per EFTSL` = round(total_revenue / total_eftsl, 0),
+    `Avg Cost per EFTSL` = round(total_cost / total_eftsl, 0)
+  )
+}
+
+create_difference_row <- function(projected, organic, period_name = "Lever Impact") {
+  tibble(
+    Period = period_name,
+    `Total EFTSL` = projected$`Total EFTSL` - organic$`Total EFTSL`,
+    `Total Revenue ($M)` = projected$`Total Revenue ($M)` - organic$`Total Revenue ($M)`,
+    `Total Cost ($M)` = projected$`Total Cost ($M)` - organic$`Total Cost ($M)`,
+    `Net Margin ($M)` = projected$`Net Margin ($M)` - organic$`Net Margin ($M)`,
+    `Margin %` = projected$`Margin %` - organic$`Margin %`,
+    `Avg Fee per EFTSL` = projected$`Avg Fee per EFTSL` - organic$`Avg Fee per EFTSL`,
+    `Avg Cost per EFTSL` = projected$`Avg Cost per EFTSL` - organic$`Avg Cost per EFTSL`
+  )
+}
+
+# Additional Helper Functions
+deduplicate_data <- function(data, group_cols, summary_cols) {
+  data %>%
+    group_by(!!!syms(group_cols)) %>%
+    summarise(!!!summary_cols, .groups = "drop")
+}
+
+create_ug_pg_summary <- function(current_data, organic_data) {
+  add_level <- function(data) {
+    data %>%
+      mutate(
+        level = case_when(
+          str_detect(gbl_course_family, "UNDERGRADUATE") ~ "Undergraduate",
+          str_detect(gbl_course_family, "POSTGRADUATE") ~ "Postgraduate", 
+          TRUE ~ "Other"
+        )
+      )
+  }
+  
+  current_summary <- add_level(current_data) %>%
+    group_by(level) %>%
+    summarise(
+      `2025 EFTSL` = round(sum(a100, na.rm = TRUE), 1),
+      `2032 Projected EFTSL` = round(sum(a100_2032_scaled, na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+  
+  organic_summary <- add_level(organic_data) %>%
+    group_by(level) %>%
+    summarise(`2032 Organic EFTSL` = round(sum(organic_eftsl_2032, na.rm = TRUE), 1), .groups = "drop")
+  
+  current_summary %>%
+    left_join(organic_summary, by = "level") %>%
+    select(level, `2025 EFTSL`, `2032 Organic EFTSL`, `2032 Projected EFTSL`) %>%
+    mutate(
+      `2025 %` = round(`2025 EFTSL` / sum(`2025 EFTSL`) * 100, 1),
+      `2032 Organic %` = round(`2032 Organic EFTSL` / sum(`2032 Organic EFTSL`) * 100, 1),
+      `2032 Projected %` = round(`2032 Projected EFTSL` / sum(`2032 Projected EFTSL`) * 100, 1),
+      `Organic Change EFTSL` = `2032 Organic EFTSL` - `2025 EFTSL`,
+      `Lever Impact EFTSL` = `2032 Projected EFTSL` - `2032 Organic EFTSL`,
+      `Organic Change %` = `2032 Organic %` - `2025 %`,
+      `Lever Impact %` = `2032 Projected %` - `2032 Organic %`
+    )
+}
+
+create_chart_data <- function(data, organic_data) {
+  baseline_data <- data %>%
+    group_by(fund_source_category) %>%
+    summarise(
+      Revenue = sum(baseline_total_revenue, na.rm = TRUE) / 1000000,
+      Cost = sum(baseline_total_cost, na.rm = TRUE) / 1000000,
+      .groups = "drop"
+    ) %>%
+    mutate(Period = "2025 Baseline")
+  
+  projected_data <- data %>%
+    group_by(fund_source_category) %>%
+    summarise(
+      Revenue = sum(projected_total_revenue, na.rm = TRUE) / 1000000,
+      Cost = sum(projected_total_cost, na.rm = TRUE) / 1000000,
+      .groups = "drop"
+    ) %>%
+    mutate(Period = "2032 Projected")
+  
+  bind_rows(baseline_data, projected_data) %>%
+    pivot_longer(cols = c(Revenue, Cost), names_to = "Type", values_to = "Amount")
+}
+
+# Additional calculation helpers
+calculate_intl_percentage <- function(data, eftsl_col) {
+  total_eftsl <- sum(data[[eftsl_col]], na.rm = TRUE)
+  intl_eftsl <- data %>% 
+    filter(fund_source_category %in% c("INTL_AUS", "INTL_OS")) %>%
+    summarise(intl = sum(!!sym(eftsl_col), na.rm = TRUE)) %>% 
+    pull(intl)
+  
+  if (total_eftsl > 0) round((intl_eftsl / total_eftsl) * 100, 1) else 0
+}
+
+create_fund_source_summary <- function(data, period_name, eftsl_col, revenue_col, cost_col, margin_col) {
+  data %>%
+    group_by(fund_source_category) %>%
+    summarise(
+      `EFTSL` = round(sum(!!sym(eftsl_col), na.rm = TRUE), 1),
+      `Revenue ($M)` = round(sum(!!sym(revenue_col), na.rm = TRUE) / 1000000, 2),
+      `Cost ($M)` = round(sum(!!sym(cost_col), na.rm = TRUE) / 1000000, 2),
+      `Margin ($M)` = round(sum(!!sym(margin_col), na.rm = TRUE) / 1000000, 2),
+      `Margin %` = round(sum(!!sym(margin_col), na.rm = TRUE) / sum(!!sym(revenue_col), na.rm = TRUE) * 100, 1),
+      `Courses` = n_distinct(gbl_course),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      Period = period_name,
+      `Int'l %` = calculate_intl_percentage(data, eftsl_col)
+    )
+}
+
+create_faculty_summary <- function(current_data, organic_data, faculty_col, filter_na = FALSE) {
+  if (filter_na) {
+    current_data <- current_data %>% filter(!is.na(!!sym(faculty_col)))
+    organic_data <- organic_data %>% filter(!is.na(!!sym(faculty_col)))
+  }
+  
+  current_summary <- current_data %>%
+    group_by(!!sym(faculty_col)) %>%
+    summarise(
+      `2025 EFTSL` = round(sum(a100, na.rm = TRUE), 1),
+      `2032 Strategy EFTSL` = round(sum(a100_2032_scaled, na.rm = TRUE), 1),
+      `Revenue ($M)` = round(sum(projected_total_revenue, na.rm = TRUE) / 1000000, 2),
+      `Cost ($M)` = round(sum(projected_total_cost, na.rm = TRUE) / 1000000, 2),
+      `Margin ($M)` = round(sum(projected_margin, na.rm = TRUE) / 1000000, 2),
+      `Margin %` = round(sum(projected_margin, na.rm = TRUE) / sum(projected_total_revenue, na.rm = TRUE) * 100, 1),
+      `Courses` = n_distinct(gbl_course),
+      `Int'l EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                       a100_2032_scaled, 0), na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+  
+  organic_summary <- organic_data %>%
+    group_by(!!sym(faculty_col)) %>%
+    summarise(`2032 Organic EFTSL` = round(sum(organic_eftsl_2032, na.rm = TRUE), 1), .groups = "drop")
+  
+  current_summary %>%
+    left_join(organic_summary, by = faculty_col) %>%
+    mutate(
+      `2032 Organic EFTSL` = coalesce(`2032 Organic EFTSL`, `2025 EFTSL`),
+      `Organic Change` = `2032 Organic EFTSL` - `2025 EFTSL`,
+      `Strategy Change` = `2032 Strategy EFTSL` - `2032 Organic EFTSL`,
+      `Int'l %` = round(ifelse(`2032 Strategy EFTSL` > 0, (`Int'l EFTSL` / `2032 Strategy EFTSL`) * 100, 0), 1)
+    ) %>%
+    select(-`Int'l EFTSL`) %>%
+    arrange(desc(`Revenue ($M)`))
+}
+
+apply_faculty_growth_filters <- function(current_data, organic_data, input) {
+  filters <- list(
+    faculty_filter = input$faculty_filter,
+    teaching_faculty_filter = input$teaching_faculty_filter,
+    course_family_filter = input$course_family_filter,
+    growth_mnhs_managed_filter = input$growth_mnhs_managed_filter,
+    growth_mnhs_taught_filter = input$growth_mnhs_taught_filter
+  )
+  
+  # Map filter names to columns for growth filters
+  filter_mapping <- list(
+    faculty_filter = "gbl_managing_degree_faculty",
+    teaching_faculty_filter = "lu_teaching_faculty",
+    course_family_filter = "gbl_course_family",
+    growth_mnhs_managed_filter = "mnhs_subfaculty_managed",
+    growth_mnhs_taught_filter = "mnhs_subfaculty_taught"
+  )
+  
+  for (filter_name in names(filters)) {
+    filter_value <- filters[[filter_name]]
+    if (!is.null(filter_value) && filter_value != "ALL") {
+      column_name <- filter_mapping[[filter_name]]
+      if (!is.null(column_name)) {
+        current_data <- current_data %>% filter(!!sym(column_name) == filter_value)
+        organic_data <- organic_data %>% filter(!!sym(column_name) == filter_value)
+      }
+    }
+  }
+  
+  list(current = current_data, organic = organic_data)
+}
+
+# Main UI
+ui <- fluidPage(
+  titlePanel("Student Mix Financial Modeling Dashboard"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      width = 3,
+      
+      h3("Strategic Levers"),
+      
+      # LEVER 1: GROWTH STRATEGY
+      checkboxInput("growth_toggle", "Enable Growth Strategy", value = FALSE),
+      conditionalPanel(
+        condition = "input.growth_toggle == true",
+        create_section_header("1. Growth Strategy", "#9b59b6"),
+        
+        numericInput("fixed_growth_rate", "Fixed Growth Rate (%)", 
+                     value = 50, min = 0, max = 200, step = 5),
+        
+        selectInput("student_demand_req", "Student Demand Requirement:",
+                    choices = c("High" = "High", "Medium/High" = "Medium/High"),
+                    selected = "Medium/High"),
+        
+        selectInput("industry_demand_req", "Industry Demand Requirement:",
+                    choices = c("High" = "High", "Medium/High" = "Medium/High", "Ignore" = "NA"),
+                    selected = "Medium/High"),
+        
+        selectInput("margin_req", "Margin Requirement:",
+                    choices = c("High" = "High", "Medium/High" = "Medium/High"),
+                    selected = "High")
+      ),
+      
+      hr(),
+      
+      # LEVER 2: PRICING
+      checkboxInput("pricing_toggle", "Hide price and cost changes", value = TRUE),
+      conditionalPanel(
+        condition = "input.pricing_toggle == true",
+        create_section_header("2. Pricing Strategy", "#3498db"),
+        
+        h5("Cost Parameters"),
+        numericInput("cost_cagr", "Cost CAGR 2023-2032 (%)", value = 4.5, min = 0, max = 20, step = 0.1),
+        numericInput("cost_reduction", "One-off Cost Reduction 2023-2025 (%)", value = 21, min = 0, max = 50, step = 1),
+        
+        h5("Fee Parameters"),
+        numericInput("csp_cagr", "CSP Fee CAGR 2025-2032 (%)", value = 2.4, min = 0, max = 10, step = 0.1),
+        
+        create_yearly_inputs("std", "Standard Fee Increases (% per year)", 
+                             c(5.7, 6.0, 4.0, 4.0, 4.0, 4.0, 4.0)),
+        
+        create_yearly_inputs("high", "High Demand Fee Increases (% per year)", 
+                             c(0.4, 4.0, 6.0, 2.0, 0.0, 0.0, 0.0)),
+        
+        checkboxInput("high_demand_toggle", "Apply High Demand Increases", value = FALSE)
+      ),
+      
+      hr(),
+      
+      # LEVER 3: EQUITY STUDENTS
+      create_section_header("3. Equity Students", "#e74c3c"),
+      checkboxInput("equity_toggle", "Enable Equity Students Program", value = FALSE),
+      conditionalPanel(
+        condition = "input.equity_toggle == true",
+        numericInput("equity_students", "Additional Equity Students", value = 4100, min = 0, max = 10000, step = 100),
+        numericInput("equity_additional_cost", "Additional Cost to Serve (%)", value = 20, min = 0, max = 100, step = 5)
+      ),
+      
+      hr(),
+      
+      # LEVER 4: EXEMPTION COHORT
+      create_section_header("4. Exemption Cohort", "#27ae60"),
+      checkboxInput("exemption_toggle", "Enable Exemption Cohort", value = FALSE),
+      conditionalPanel(
+        condition = "input.exemption_toggle == true",
+        numericInput("exemption_ug", "Undergraduate Students", value = 1000, min = 0, max = 5000, step = 50),
+        numericInput("exemption_pg", "Postgraduate Students", value = 0, min = 0, max = 5000, step = 50)
+      ),
+      
+      hr(),
+      
+      # ORGANIC GROWTH CONTROLS
+      create_section_header("Organic Growth Controls", "#ff9500"),
+      checkboxInput("organic_growth_toggle", "Enable Custom Organic Growth Rates", value = FALSE),
+      conditionalPanel(
+        condition = "input.organic_growth_toggle == true",
+        
+        h5("Growth Rates by Fund Source x Course Family (%)"),
+        
+        create_growth_rate_inputs("csp", "CSP Growth Rates", c(2.8521352, 0.7738744)),
+        create_growth_rate_inputs("intl", "International Growth Rates", c(5.2134485, 2.7513981)),
+        create_growth_rate_inputs("dom", "Domestic Fee Paying Growth Rates", c(0, 2.8582617)),
+        
+        p("Note: Growth rates are applied to 2025 baseline EFTSL. Government-mandated and discontinued courses are not affected.", 
+          style = "font-size: 12px; color: #666; margin-top: 10px;")
+      ),
+      
+      hr(),
+      
+      # DATA EXPORT
+      create_section_header("Data Export", "#f39c12"),
+      downloadButton("export_excel", "Export Raw Data to Excel", 
+                     class = "btn-primary", style = "width: 100%; margin-top: 10px;")
+    ),
+    
+    mainPanel(
+      width = 9,
+      
+      tabsetPanel(
+        # FINANCIAL SUMMARY TAB
+        tabPanel("Financial Summary", 
+                 h3("Overall Financial Impact"),
+                 
+                 create_filter_row(list(
+                   list(id = "financial_faculty_filter", label = "Filter by Managing Faculty:", 
+                        choices = c("All Faculties" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "financial_teaching_filter", label = "Filter by Teaching Faculty:", 
+                        choices = c("All Teaching Faculties" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "financial_course_family_filter", label = "Filter by Course Family:", 
+                        choices = c("All Course Families" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "financial_mnhs_managed_filter", label = "Filter by MNHS Subfaculty Managed:", 
+                        choices = c("All MNHS Subfaculties" = "ALL"), selected = "ALL", width = 3),
+                   list(id = "financial_mnhs_taught_filter", label = "Filter by MNHS Subfaculty Taught:", 
+                        choices = c("All MNHS Subfaculties" = "ALL"), selected = "ALL", width = 3)
+                 )),
+                 
+                 fluidRow(
+                   column(6, DT::dataTableOutput("financial_summary")),
+                   column(6, plotlyOutput("revenue_cost_chart"))
+                 ),
+                 
+                 br(),
+                 h4("By Fund Source"),
+                 DT::dataTableOutput("fund_source_summary"),
+                 
+                 br(),
+                 h4("UG/PG Mix"),
+                 DT::dataTableOutput("ug_pg_mix_summary")
+        ),
+        
+        # LEVER BREAKDOWN TAB
+        tabPanel("Lever Breakdown",
+                 h3("Strategic Lever Impact Breakdown"),
+                 
+                 create_filter_row(list(
+                   list(id = "lever_faculty_filter", label = "Filter by Managing Faculty:", 
+                        choices = c("All Faculties" = "ALL"), selected = "ALL", width = 3)
+                 )),
+                 
+                 conditionalPanel(
+                   condition = "input.growth_toggle == true",
+                   h4("Growth Strategy Impact", style = "color: #9b59b6;"),
+                   DT::dataTableOutput("growth_lever_breakdown"),
+                   br()
+                 ),
+                 
+                 conditionalPanel(
+                   condition = "input.high_demand_toggle == true",
+                   h4("High Demand Fee Increases", style = "color: #3498db;"),
+                   DT::dataTableOutput("high_demand_breakdown")
+                 )
+        ),
+        
+        # FACULTY GROWTH VIEW TAB
+        tabPanel("Faculty Growth View",
+                 h3("Faculty Growth Analysis"),
+                 
+                 create_filter_row(list(
+                   list(id = "faculty_growth_grouping", label = "Group By:", 
+                        choices = c("Course Name" = "course_name", "Course Group" = "course_group_mapping"), 
+                        selected = "course_name", width = 2),
+                   list(id = "faculty_filter", label = "Filter by Managing Faculty:", 
+                        choices = c("All Faculties" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "teaching_faculty_filter", label = "Filter by Teaching Faculty:", 
+                        choices = c("All Teaching Faculties" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "course_family_filter", label = "Filter by Course Family:", 
+                        choices = c("All Course Families" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "growth_mnhs_managed_filter", label = "Filter by MNHS Managed:", 
+                        choices = c("All MNHS" = "ALL"), selected = "ALL", width = 2),
+                   list(id = "growth_mnhs_taught_filter", label = "Filter by MNHS Taught:", 
+                        choices = c("All MNHS" = "ALL"), selected = "ALL", width = 2)
+                 )),
+                 
+                 fluidRow(
+                   column(3, downloadButton("export_faculty_growth", "Export Table to Excel", 
+                                            class = "btn-success", style = "margin-top: 10px;"))
+                 ),
+                 
+                 DT::dataTableOutput("faculty_growth_table")
+        ),
+        
+        # STUDENT MIX ANALYSIS TAB
+        tabPanel("Student Mix Analysis",
+                 h3("Faculty Analysis"),
+                 
+                 fluidRow(
+                   column(4, h4("By Managing Faculty")),
+                   column(4, h4("By Teaching Faculty")),
+                   column(4, br(), 
+                          downloadButton("export_faculty_analysis", "Export Both Tables to Excel", 
+                                         class = "btn-success", 
+                                         style = "width: 100%; margin-top: 10px;"))
+                 ),
+                 
+                 fluidRow(
+                   column(6, DT::dataTableOutput("faculty_managing_summary")),
+                   column(6, DT::dataTableOutput("faculty_teaching_summary"))
+                 )
+        )
+      )
+    )
+  )
+)
+
+# Server
+server <- function(input, output, session) {
+  
+  # Reactive calculation for CSP 2032 averages
+  csp_averages_2032 <- reactive({
+    standard_increases <- get_fee_increases(input, "standard")
+    high_demand_increases <- get_fee_increases(input, "high")
+    
+    csp_data_2032 <- final_data_scaled %>%
+      filter(fund_source_category == "CSP") %>%
+      rowwise() %>%
+      mutate(
+        adjusted_cost_2032 = calculate_adjusted_costs(cost_per_eftsl, input$cost_cagr, input$cost_reduction),
+        adjusted_fee_2032 = calculate_adjusted_fees(
+          fee_rate_per_eftsl, fund_source_category, student_demand_category,
+          input$csp_cagr, standard_increases, high_demand_increases, input$high_demand_toggle
+        )
+      ) %>%
+      ungroup()
+    
+    list(
+      avg_revenue = round(mean(csp_data_2032$adjusted_fee_2032, na.rm = TRUE), 0),
+      avg_cost = round(mean(csp_data_2032$adjusted_cost_2032, na.rm = TRUE), 0)
+    )
+  })
+  
+  # Update equity defaults when parameters change
+  observe({
+    averages <- csp_averages_2032()
+    
+    updateNumericInput(session, "equity_revenue", 
+                       value = averages$avg_revenue,
+                       label = paste0("Average Revenue per Student ($) [CSP 2032 avg: $", 
+                                      format(averages$avg_revenue, big.mark = ","), "]"))
+    
+    updateNumericInput(session, "equity_cost",
+                       value = averages$avg_cost, 
+                       label = paste0("Base Cost per Student ($) [CSP 2032 avg: $",
+                                      format(averages$avg_cost, big.mark = ","), "]"))
+  })
+  
+  # Main reactive data processing pipeline
+  processed_data <- reactive({
+    data <- final_data_scaled %>%
+      calculate_dynamic_margins(input) %>%
+      apply_growth_strategy(input) %>%
+      select(-dynamic_cost_2032, -dynamic_fee_2032, -dynamic_margin_per_eftsl) %>%  # Cleanup temp columns
+      apply_financial_adjustments(input) %>%
+      distribute_additional_students(input, "equity") %>%
+      distribute_additional_students(input, "exemption")
+    
+    return(data)
+  })
+  
+  # Calculate 2032 Organic baseline
+  organic_2032_data <- reactive({
+    standard_increases <- get_fee_increases(input, "standard")
+    
+    final_data_scaled %>%
+      mutate(
+        organic_cost_per_eftsl = calculate_adjusted_costs(cost_per_eftsl, input$cost_cagr, input$cost_reduction),
+        organic_fee_per_eftsl = case_when(
+          fund_source_category == "CSP" ~ fee_rate_per_eftsl * (1 + input$csp_cagr/100)^7,
+          TRUE ~ {
+            cumulative_factor <- prod(1 + standard_increases/100)
+            fee_rate_per_eftsl * cumulative_factor
+          }
+        )
+      ) %>%
+      apply_organic_growth_rates(input) %>%
+      mutate(
+        organic_total_cost = organic_cost_per_eftsl * organic_eftsl_2032,
+        organic_total_revenue = organic_fee_per_eftsl * organic_eftsl_2032,
+        organic_margin = organic_total_revenue - organic_total_cost,
+        organic_margin_percent = ifelse(organic_total_revenue > 0, 
+                                        (organic_margin / organic_total_revenue) * 100, 0)
+      )
+  })
+  # Export functionality  
+  output$export_excel <- downloadHandler(
+    filename = function() paste0("student_mix_analysis_", Sys.Date(), ".xlsx"),
+    content = function(file) {
+      library(openxlsx)
+      
+      current_data <- processed_data()
+      
+      export_data <- current_data %>%
+        mutate(
+          `2025 EFTSL` = a100,
+          `Strategy 1 2032 EFTSL` = a100_2032_scaled,
+          `Organic 2032 EFTSL` = calculate_organic_eftsl(current_data, input)
+        ) %>%
+        select(-a100, -a100_2032_scaled)
+      
+      wb <- createWorkbook()
+      addWorksheet(wb, "Raw Data")
+      writeData(wb, "Raw Data", export_data)
+      addStyle(wb, "Raw Data", 
+               style = createStyle(textDecoration = "bold"), 
+               rows = 1, cols = 1:ncol(export_data))
+      
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  
+  # Update all financial summary filters
+  observe({
+    data <- processed_data()
+    
+    filter_configs <- list(
+      list(id = "financial_faculty_filter", column = "gbl_managing_degree_faculty", 
+           all_option = c("All Faculties" = "ALL")),
+      list(id = "financial_teaching_filter", column = "lu_teaching_faculty", 
+           all_option = c("All Teaching Faculties" = "ALL")),
+      list(id = "financial_course_family_filter", column = "gbl_course_family", 
+           all_option = c("All Course Families" = "ALL")),
+      list(id = "financial_mnhs_managed_filter", column = "mnhs_subfaculty_managed", 
+           all_option = c("All MNHS Subfaculties" = "ALL")),
+      list(id = "financial_mnhs_taught_filter", column = "mnhs_subfaculty_taught", 
+           all_option = c("All MNHS Subfaculties" = "ALL"))
+    )
+    
+    update_filter_choices(session, data, filter_configs)
+  })
+  
+  # Financial Summary Table
+  output$financial_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply all filters
+    filters <- list(
+      financial_faculty_filter = input$financial_faculty_filter,
+      financial_teaching_filter = input$financial_teaching_filter,
+      financial_course_family_filter = input$financial_course_family_filter,
+      financial_mnhs_managed_filter = input$financial_mnhs_managed_filter,
+      financial_mnhs_taught_filter = input$financial_mnhs_taught_filter
+    )
+    
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Create summary rows
+    baseline_summary <- create_summary_row(
+      current_filtered, "2025 Baseline", "a100", 
+      "baseline_total_revenue", "baseline_total_cost", "baseline_margin"
+    )
+    
+    organic_summary <- create_summary_row(
+      organic_filtered, "2032 Organic", "organic_eftsl_2032",
+      "organic_total_revenue", "organic_total_cost", "organic_margin"
+    )
+    
+    projected_summary <- create_summary_row(
+      current_filtered, "2032 Projected", "a100_2032_scaled",
+      "projected_total_revenue", "projected_total_cost", "projected_margin"
+    )
+    
+    change_summary <- create_difference_row(projected_summary, organic_summary)
+    
+    summary_comparison <- bind_rows(baseline_summary, organic_summary, projected_summary, change_summary)
+    
+    DT::datatable(summary_comparison, options = list(dom = 't', pageLength = 4), rownames = FALSE)
+  })
+  
+  # Update lever breakdown faculty filter
+  observe({
+    data <- processed_data()
+    faculty_list <- sort(unique(data$gbl_managing_degree_faculty))
+    choices <- c("All Faculties" = "ALL", setNames(faculty_list, faculty_list))
+    updateSelectInput(session, "lever_faculty_filter", choices = choices)
+  })
+  
+  # Growth Strategy Breakdown
+  output$growth_lever_breakdown <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply faculty filter
+    filters <- list(lever_faculty_filter = input$lever_faculty_filter)
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Group and summarize data
+    current_grouped <- current_filtered %>%
+      group_by(course_name) %>%
+      summarise(
+        Faculty = first(gbl_managing_degree_faculty),
+        `Fund Sources` = paste(unique(fund_source_category), collapse = ", "),
+        `Student Demand` = first(student_demand_category),
+        `Industry Demand` = first(industry_demand_category),
+        `2025 EFTSL` = sum(a100, na.rm = TRUE),
+        `2032 Projected EFTSL` = sum(a100_2032_scaled, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    organic_grouped <- organic_filtered %>%
+      group_by(course_name) %>%
+      summarise(`2032 Organic EFTSL` = sum(organic_eftsl_2032, na.rm = TRUE), .groups = "drop")
+    
+    # Calculate growth impact
+    growth_impact <- current_grouped %>%
+      left_join(organic_grouped, by = "course_name") %>%
+      mutate(
+        `2032 Organic EFTSL` = coalesce(`2032 Organic EFTSL`, `2025 EFTSL`),
+        `Difference Organic to Projected` = `2032 Projected EFTSL` - `2032 Organic EFTSL`,
+        `Difference 2025 to Projected` = `2032 Projected EFTSL` - `2025 EFTSL`
+      ) %>%
+      filter(`Difference Organic to Projected` > 0.1) %>%
+      select(
+        `Course Name` = course_name, Faculty, `Fund Sources`, `Student Demand`, `Industry Demand`,
+        `2025 EFTSL`, `2032 Organic EFTSL`, `2032 Projected EFTSL`,
+        `Difference Organic to Projected`, `Difference 2025 to Projected`
+      ) %>%
+      mutate(across(contains("EFTSL"), ~ round(.x, 1))) %>%
+      arrange(desc(`Difference Organic to Projected`))
+    
+    if (nrow(growth_impact) == 0) {
+      empty_df <- data.frame(Message = "No courses received additional growth from strategic levers")
+      return(DT::datatable(empty_df, options = list(dom = 't'), rownames = FALSE))
+    }
+    
+    # Style configuration
+    column_styles <- list(
+      list(columns = "2025 EFTSL", color = "#ffe6cc"),
+      list(columns = "2032 Organic EFTSL", color = "#fff2cc"),
+      list(columns = "2032 Projected EFTSL", color = "#cceeff"),
+      list(columns = "Difference Organic to Projected", color = "#ccffcc"),
+      list(columns = "Difference 2025 to Projected", color = "#d4ffcc")
+    )
+    
+    dt <- DT::datatable(growth_impact, 
+                        options = list(pageLength = 25, scrollX = TRUE),
+                        filter = 'top', rownames = FALSE)
+    
+    # Apply styles
+    for (style in column_styles) {
+      dt <- dt %>% DT::formatStyle(style$columns, backgroundColor = style$color)
+    }
+    
+    dt
+  }) 
+  
+  # UG/PG Mix Summary
+  output$ug_pg_mix_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply all financial filters
+    filters <- list(
+      financial_faculty_filter = input$financial_faculty_filter,
+      financial_teaching_filter = input$financial_teaching_filter,
+      financial_course_family_filter = input$financial_course_family_filter,
+      financial_mnhs_managed_filter = input$financial_mnhs_managed_filter,
+      financial_mnhs_taught_filter = input$financial_mnhs_taught_filter
+    )
+    
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    ug_pg_mix <- create_ug_pg_summary(current_filtered, organic_filtered) %>%
+      select(
+        Level = level, `2025 EFTSL`, `2025 %`, `2032 Organic EFTSL`, `2032 Organic %`, 
+        `2032 Projected EFTSL`, `2032 Projected %`, `Organic Change EFTSL`, `Organic Change %`,
+        `Lever Impact EFTSL`, `Lever Impact %`
+      )
+    
+    DT::datatable(ug_pg_mix, options = list(dom = 't', scrollX = TRUE), rownames = FALSE) %>%
+      DT::formatStyle(c("Organic Change EFTSL", "Organic Change %"), backgroundColor = "#fff2cc") %>%
+      DT::formatStyle(c("Lever Impact EFTSL", "Lever Impact %"), backgroundColor = "#ccffcc")
+  })
+  
+  # Revenue vs Cost Chart
+  output$revenue_cost_chart <- renderPlotly({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply all financial filters
+    filters <- list(
+      financial_faculty_filter = input$financial_faculty_filter,
+      financial_teaching_filter = input$financial_teaching_filter,
+      financial_course_family_filter = input$financial_course_family_filter,
+      financial_mnhs_managed_filter = input$financial_mnhs_managed_filter,
+      financial_mnhs_taught_filter = input$financial_mnhs_taught_filter
+    )
+    
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    chart_data <- create_chart_data(current_filtered, organic_filtered)
+    
+    p <- ggplot(chart_data, aes(x = fund_source_category, y = Amount, fill = Type)) +
+      geom_col(position = "dodge") +
+      facet_wrap(~ Period) +
+      labs(title = "Revenue vs Cost Comparison", x = "Fund Source", y = "Amount ($M)") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1))
+    
+    ggplotly(p)
+  })
+  
+  # Update all financial summary filters
+  observe({
+    data <- processed_data()
+    
+    filter_configs <- list(
+      list(id = "financial_faculty_filter", column = "gbl_managing_degree_faculty", 
+           all_option = c("All Faculties" = "ALL")),
+      list(id = "financial_teaching_filter", column = "lu_teaching_faculty", 
+           all_option = c("All Teaching Faculties" = "ALL")),
+      list(id = "financial_course_family_filter", column = "gbl_course_family", 
+           all_option = c("All Course Families" = "ALL")),
+      list(id = "financial_mnhs_managed_filter", column = "mnhs_subfaculty_managed", 
+           all_option = c("All MNHS Subfaculties" = "ALL")),
+      list(id = "financial_mnhs_taught_filter", column = "mnhs_subfaculty_taught", 
+           all_option = c("All MNHS Subfaculties" = "ALL"))
+    )
+    
+    update_filter_choices(session, data, filter_configs)
+  })
+  
+  # Financial Summary Table
+  output$financial_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply all filters
+    filters <- list(
+      financial_faculty_filter = input$financial_faculty_filter,
+      financial_teaching_filter = input$financial_teaching_filter,
+      financial_course_family_filter = input$financial_course_family_filter,
+      financial_mnhs_managed_filter = input$financial_mnhs_managed_filter,
+      financial_mnhs_taught_filter = input$financial_mnhs_taught_filter
+    )
+    
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Create summary rows
+    baseline_summary <- create_summary_row(
+      current_filtered, "2025 Baseline", "a100", 
+      "baseline_total_revenue", "baseline_total_cost", "baseline_margin"
+    )
+    
+    organic_summary <- create_summary_row(
+      organic_filtered, "2032 Organic", "organic_eftsl_2032",
+      "organic_total_revenue", "organic_total_cost", "organic_margin"
+    )
+    
+    projected_summary <- create_summary_row(
+      current_filtered, "2032 Projected", "a100_2032_scaled",
+      "projected_total_revenue", "projected_total_cost", "projected_margin"
+    )
+    
+    change_summary <- create_difference_row(projected_summary, organic_summary)
+    
+    summary_comparison <- bind_rows(baseline_summary, organic_summary, projected_summary, change_summary)
+    
+    DT::datatable(summary_comparison, options = list(dom = 't', pageLength = 4), rownames = FALSE)
+  })
+  
+  # Update lever breakdown faculty filter
+  observe({
+    data <- processed_data()
+    faculty_list <- sort(unique(data$gbl_managing_degree_faculty))
+    choices <- c("All Faculties" = "ALL", setNames(faculty_list, faculty_list))
+    updateSelectInput(session, "lever_faculty_filter", choices = choices)
+  })
+  
+  # Growth Strategy Breakdown
+  output$growth_lever_breakdown <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply faculty filter
+    filters <- list(lever_faculty_filter = input$lever_faculty_filter)
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Group and summarize data
+    current_grouped <- current_filtered %>%
+      group_by(course_name) %>%
+      summarise(
+        Faculty = first(gbl_managing_degree_faculty),
+        `Fund Sources` = paste(unique(fund_source_category), collapse = ", "),
+        `Student Demand` = first(student_demand_category),
+        `Industry Demand` = first(industry_demand_category),
+        `2025 EFTSL` = sum(a100, na.rm = TRUE),
+        `2032 Projected EFTSL` = sum(a100_2032_scaled, na.rm = TRUE),
+        .groups = "drop"
+      )
+    
+    organic_grouped <- organic_filtered %>%
+      group_by(course_name) %>%
+      summarise(`2032 Organic EFTSL` = sum(organic_eftsl_2032, na.rm = TRUE), .groups = "drop")
+    
+    # Calculate growth impact
+    growth_impact <- current_grouped %>%
+      left_join(organic_grouped, by = "course_name") %>%
+      mutate(
+        `2032 Organic EFTSL` = coalesce(`2032 Organic EFTSL`, `2025 EFTSL`),
+        `Difference Organic to Projected` = `2032 Projected EFTSL` - `2032 Organic EFTSL`,
+        `Difference 2025 to Projected` = `2032 Projected EFTSL` - `2025 EFTSL`
+      ) %>%
+      filter(`Difference Organic to Projected` > 0.1) %>%
+      select(
+        `Course Name` = course_name, Faculty, `Fund Sources`, `Student Demand`, `Industry Demand`,
+        `2025 EFTSL`, `2032 Organic EFTSL`, `2032 Projected EFTSL`,
+        `Difference Organic to Projected`, `Difference 2025 to Projected`
+      ) %>%
+      mutate(across(contains("EFTSL"), ~ round(.x, 1))) %>%
+      arrange(desc(`Difference Organic to Projected`))
+    
+    if (nrow(growth_impact) == 0) {
+      empty_df <- data.frame(Message = "No courses received additional growth from strategic levers")
+      return(DT::datatable(empty_df, options = list(dom = 't'), rownames = FALSE))
+    }
+    
+    # Style configuration
+    column_styles <- list(
+      list(columns = "2025 EFTSL", color = "#ffe6cc"),
+      list(columns = "2032 Organic EFTSL", color = "#fff2cc"),
+      list(columns = "2032 Projected EFTSL", color = "#cceeff"),
+      list(columns = "Difference Organic to Projected", color = "#ccffcc"),
+      list(columns = "Difference 2025 to Projected", color = "#d4ffcc")
+    )
+    
+    dt <- DT::datatable(growth_impact, 
+                        options = list(pageLength = 25, scrollX = TRUE),
+                        filter = 'top', rownames = FALSE)
+    
+    # Apply styles
+    for (style in column_styles) {
+      dt <- dt %>% DT::formatStyle(style$columns, backgroundColor = style$color)
+    }
+    
+    dt
+  })
+  
+  # Fund Source Summary
+  output$fund_source_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply all financial filters
+    filters <- list(
+      financial_faculty_filter = input$financial_faculty_filter,
+      financial_teaching_filter = input$financial_teaching_filter,
+      financial_course_family_filter = input$financial_course_family_filter,
+      financial_mnhs_managed_filter = input$financial_mnhs_managed_filter,
+      financial_mnhs_taught_filter = input$financial_mnhs_taught_filter
+    )
+    
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Create fund source summaries for each period
+    baseline_fund <- create_fund_source_summary(
+      current_filtered, "2025 Baseline", "a100", 
+      "baseline_total_revenue", "baseline_total_cost", "baseline_margin"
+    )
+    
+    organic_fund <- create_fund_source_summary(
+      organic_filtered, "2032 Organic", "organic_eftsl_2032",
+      "organic_total_revenue", "organic_total_cost", "organic_margin"
+    )
+    
+    projected_fund <- create_fund_source_summary(
+      current_filtered, "2032 Projected", "a100_2032_scaled",
+      "projected_total_revenue", "projected_total_cost", "projected_margin"
+    )
+    
+    fund_comparison <- bind_rows(baseline_fund, organic_fund, projected_fund) %>%
+      select(fund_source_category, Period, `EFTSL`, `Revenue ($M)`, `Cost ($M)`, 
+             `Margin ($M)`, `Margin %`, `Int'l %`, `Courses`) %>%
+      arrange(fund_source_category, Period)
+    
+    DT::datatable(fund_comparison, options = list(pageLength = 15, scrollX = TRUE), rownames = FALSE) %>%
+      DT::formatStyle("Int'l %", backgroundColor = "#e6f3ff")
+  })
+  
+  # Update all filter dropdowns
+  observe({
+    data <- processed_data()
+    
+    # Financial summary filters
+    financial_configs <- list(
+      list(id = "financial_faculty_filter", column = "gbl_managing_degree_faculty", 
+           all_option = c("All Faculties" = "ALL")),
+      list(id = "financial_teaching_filter", column = "lu_teaching_faculty", 
+           all_option = c("All Teaching Faculties" = "ALL"))
+    )
+    
+    # Faculty growth filters  
+    growth_configs <- list(
+      list(id = "faculty_filter", column = "gbl_managing_degree_faculty", 
+           all_option = c("All Faculties" = "ALL")),
+      list(id = "teaching_faculty_filter", column = "lu_teaching_faculty", 
+           all_option = c("All Teaching Faculties" = "ALL")),
+      list(id = "course_family_filter", column = "gbl_course_family", 
+           all_option = c("All Course Families" = "ALL")),
+      list(id = "growth_mnhs_managed_filter", column = "mnhs_subfaculty_managed", 
+           all_option = c("All MNHS" = "ALL")),
+      list(id = "growth_mnhs_taught_filter", column = "mnhs_subfaculty_taught", 
+           all_option = c("All MNHS" = "ALL"))
+    )
+    
+    all_configs <- c(financial_configs, growth_configs)
+    update_filter_choices(session, data, all_configs)
+  })
+  
+  # Faculty Growth Table
+  output$faculty_growth_table <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply filters
+    filtered_data <- apply_faculty_growth_filters(current_data, organic_data, input)
+    current_filtered <- filtered_data$current
+    organic_filtered <- filtered_data$organic
+    
+    group_col <- input$faculty_growth_grouping
+    
+    # Calculate strategy metrics
+    strategy_growth <- current_filtered %>%
+      group_by(!!sym(group_col)) %>%
+      summarise(
+        `2025 EFTSL` = round(sum(a100, na.rm = TRUE), 1),
+        `2025 International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                      a100, 0), na.rm = TRUE), 1),
+        `2032 Strategy 1 EFTSL` = round(sum(a100_2032_scaled, na.rm = TRUE), 1),
+        `Strategy 1 International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                            a100_2032_scaled, 0), na.rm = TRUE), 1),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        `2025 INT EFTSL %` = round(ifelse(`2025 EFTSL` > 0, 
+                                          (`2025 International EFTSL` / `2025 EFTSL`) * 100, 0), 1),
+        `2032 Strategy 1 INT EFTSL %` = round(ifelse(`2032 Strategy 1 EFTSL` > 0, 
+                                                     (`Strategy 1 International EFTSL` / `2032 Strategy 1 EFTSL`) * 100, 0), 1)
+      )
+    
+    # Calculate organic metrics
+    organic_growth <- organic_filtered %>%
+      group_by(!!sym(group_col)) %>%
+      summarise(
+        `2032 Organic Growth EFTSL` = round(sum(organic_eftsl_2032, na.rm = TRUE), 1),
+        `Organic International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                         organic_eftsl_2032, 0), na.rm = TRUE), 1),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        `2032 Organic INT EFTSL %` = round(ifelse(`2032 Organic Growth EFTSL` > 0, 
+                                                  (`Organic International EFTSL` / `2032 Organic Growth EFTSL`) * 100, 0), 1)
+      )
+    
+    # Combine and calculate differences
+    faculty_growth <- strategy_growth %>%
+      left_join(organic_growth, by = group_col) %>%
+      mutate(
+        `Strategy 1 EFTSL Change from 2025` = round(`2032 Strategy 1 EFTSL` - `2025 EFTSL`, 1),
+        `Strategy 1 EFTSL Change from Organic` = round(`2032 Strategy 1 EFTSL` - `2032 Organic Growth EFTSL`, 1)
+      ) %>%
+      select(
+        `Group` = !!sym(group_col), `2025 INT EFTSL %`, `2032 Organic INT EFTSL %`, `2032 Strategy 1 INT EFTSL %`,
+        `2025 EFTSL`, `2032 Organic Growth EFTSL`, `2032 Strategy 1 EFTSL`,
+        `Strategy 1 EFTSL Change from 2025`, `Strategy 1 EFTSL Change from Organic`
+      ) %>%
+      arrange(desc(`2032 Strategy 1 EFTSL`))
+    
+    # Apply styling
+    growth_column_styles <- list(
+      list(columns = "2025 INT EFTSL %", color = "#ffe6cc"),
+      list(columns = "2032 Organic INT EFTSL %", color = "#fff2cc"),
+      list(columns = "2032 Strategy 1 INT EFTSL %", color = "#cceeff")
+    )
+    
+    dt <- DT::datatable(faculty_growth, options = list(pageLength = 25, scrollX = TRUE), rownames = FALSE)
+    
+    for (style in growth_column_styles) {
+      dt <- dt %>% DT::formatStyle(style$columns, backgroundColor = style$color)
+    }
+    
+    dt %>%
+      DT::formatStyle("Strategy 1 EFTSL Change from 2025",
+                      backgroundColor = DT::styleInterval(0, c("#ffcccc", "#d4ffcc"))) %>%
+      DT::formatStyle("Strategy 1 EFTSL Change from Organic",
+                      backgroundColor = DT::styleInterval(0, c("#ffcccc", "#ccffcc")))
+  })
+  
+  # Faculty summaries
+  output$faculty_managing_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    faculty_summary <- create_faculty_summary(current_data, organic_data, "gbl_managing_degree_faculty")
+    
+    DT::datatable(faculty_summary, options = list(pageLength = 15, scrollX = TRUE), rownames = FALSE) %>%
+      DT::formatStyle("Organic Change", backgroundColor = DT::styleInterval(0, c("#ffcccc", "#fff2cc"))) %>%
+      DT::formatStyle("Strategy Change", backgroundColor = DT::styleInterval(0, c("#ffcccc", "#ccffcc"))) %>%
+      DT::formatStyle("Int'l %", backgroundColor = "#e6f3ff")
+  })
+  
+  output$faculty_teaching_summary <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    faculty_summary <- create_faculty_summary(current_data, organic_data, "lu_teaching_faculty", filter_na = TRUE)
+    
+    DT::datatable(faculty_summary, options = list(pageLength = 15, scrollX = TRUE), rownames = FALSE) %>%
+      DT::formatStyle("Organic Change", backgroundColor = DT::styleInterval(0, c("#ffcccc", "#fff2cc"))) %>%
+      DT::formatStyle("Strategy Change", backgroundColor = DT::styleInterval(0, c("#ffcccc", "#ccffcc"))) %>%
+      DT::formatStyle("Int'l %", backgroundColor = "#e6f3ff")
+  })
+  
+  # Export handlers
+  output$export_faculty_growth <- downloadHandler(
+    filename = function() paste0("faculty_growth_analysis_", Sys.Date(), ".xlsx"),
+    content = function(file) {
+      library(openxlsx)
+      
+      current_data <- processed_data()
+      organic_data <- organic_2032_data()
+      
+      # Apply same filters as table
+      filtered_data <- apply_faculty_growth_filters(current_data, organic_data, input)
+      
+      # Use same calculation logic as table
+      group_col <- input$faculty_growth_grouping
+      
+      strategy_growth <- filtered_data$current %>%
+        group_by(!!sym(group_col)) %>%
+        summarise(
+          `2025 EFTSL` = round(sum(a100, na.rm = TRUE), 1),
+          `2025 International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                        a100, 0), na.rm = TRUE), 1),
+          `2032 Strategy 1 EFTSL` = round(sum(a100_2032_scaled, na.rm = TRUE), 1),
+          `Strategy 1 International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                              a100_2032_scaled, 0), na.rm = TRUE), 1),
+          .groups = "drop"
+        ) %>%
+        mutate(
+          `2025 INT EFTSL %` = round(ifelse(`2025 EFTSL` > 0, 
+                                            (`2025 International EFTSL` / `2025 EFTSL`) * 100, 0), 1),
+          `2032 Strategy 1 INT EFTSL %` = round(ifelse(`2032 Strategy 1 EFTSL` > 0, 
+                                                       (`Strategy 1 International EFTSL` / `2032 Strategy 1 EFTSL`) * 100, 0), 1)
+        )
+      
+      organic_growth <- filtered_data$organic %>%
+        group_by(!!sym(group_col)) %>%
+        summarise(
+          `2032 Organic Growth EFTSL` = round(sum(organic_eftsl_2032, na.rm = TRUE), 1),
+          `Organic International EFTSL` = round(sum(ifelse(fund_source_category %in% c("INTL_AUS", "INTL_OS"), 
+                                                           organic_eftsl_2032, 0), na.rm = TRUE), 1),
+          .groups = "drop"
+        ) %>%
+        mutate(
+          `2032 Organic INT EFTSL %` = round(ifelse(`2032 Organic Growth EFTSL` > 0, 
+                                                    (`Organic International EFTSL` / `2032 Organic Growth EFTSL`) * 100, 0), 1)
+        )
+      
+      export_data <- strategy_growth %>%
+        left_join(organic_growth, by = group_col) %>%
+        mutate(
+          `Strategy 1 EFTSL Change from 2025` = round(`2032 Strategy 1 EFTSL` - `2025 EFTSL`, 1),
+          `Strategy 1 EFTSL Change from Organic` = round(`2032 Strategy 1 EFTSL` - `2032 Organic Growth EFTSL`, 1)
+        ) %>%
+        select(`Group` = !!sym(group_col), everything()) %>%
+        arrange(desc(`2032 Strategy 1 EFTSL`))
+      
+      wb <- createWorkbook()
+      addWorksheet(wb, "Faculty Growth Analysis")
+      writeData(wb, "Faculty Growth Analysis", export_data)
+      addStyle(wb, "Faculty Growth Analysis", 
+               style = createStyle(textDecoration = "bold"), 
+               rows = 1, cols = 1:ncol(export_data))
+      
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  # High Demand Fee Increases Breakdown
+  output$high_demand_breakdown <- DT::renderDataTable({
+    current_data <- processed_data()
+    organic_data <- organic_2032_data()
+    
+    # Apply faculty filter
+    filters <- list(lever_faculty_filter = input$lever_faculty_filter)
+    current_filtered <- apply_filters(current_data, filters)
+    organic_filtered <- apply_filters(organic_data, filters)
+    
+    # Deduplicate data
+    current_clean <- deduplicate_data(
+      current_filtered,
+      c("gbl_course", "fund_source_category"),
+      list(
+        course_name = first(course_name),
+        gbl_managing_degree_faculty = first(gbl_managing_degree_faculty),
+        student_demand_category = first(student_demand_category),
+        fee_rate_per_eftsl = first(fee_rate_per_eftsl),
+        adjusted_fee_per_eftsl = first(adjusted_fee_per_eftsl),
+        a100_2032_scaled = sum(a100_2032_scaled, na.rm = TRUE)
+      )
+    )
+    
+    organic_clean <- deduplicate_data(
+      organic_filtered,
+      c("gbl_course", "fund_source_category"),
+      list(
+        organic_fee_per_eftsl = first(organic_fee_per_eftsl),
+        organic_eftsl_2032 = sum(organic_eftsl_2032, na.rm = TRUE)
+      )
+    )
+    
+    # Calculate high demand impact
+    high_demand_impact <- current_clean %>%
+      filter(student_demand_category == "High" & fund_source_category != "CSP") %>%
+      left_join(organic_clean, by = c("gbl_course", "fund_source_category")) %>%
+      mutate(
+        diff_2025_to_strategy = adjusted_fee_per_eftsl - fee_rate_per_eftsl,
+        diff_organic_to_strategy = adjusted_fee_per_eftsl - organic_fee_per_eftsl
+      ) %>%
+      filter(diff_2025_to_strategy > 0 & 
+               abs(diff_2025_to_strategy / fee_rate_per_eftsl) > 0.001) %>%
+      select(
+        Course = gbl_course, `Course Name` = course_name, `Fund Source` = fund_source_category,
+        Faculty = gbl_managing_degree_faculty, `Student Demand` = student_demand_category,
+        `2025 Fee per EFTSL` = fee_rate_per_eftsl, `2032 Organic Fee per EFTSL` = organic_fee_per_eftsl,
+        `2032 Strategy Fee per EFTSL` = adjusted_fee_per_eftsl,
+        `Difference 2025 to Strategy` = diff_2025_to_strategy,
+        `Difference Organic to Strategy` = diff_organic_to_strategy
+      ) %>%
+      mutate(across(contains("EFTSL") | contains("Difference"), ~ round(.x, 0))) %>%
+      arrange(`Course Name`, `Fund Source`)
+    
+    if (nrow(high_demand_impact) == 0) {
+      empty_df <- data.frame(Message = "No high demand courses are receiving fee increases")
+      return(DT::datatable(empty_df, options = list(dom = 't'), rownames = FALSE))
+    }
+    
+    unique_course_codes <- length(unique(high_demand_impact$Course))
+    
+    column_styles <- list(
+      list(columns = "2025 Fee per EFTSL", color = "#ffe6cc"),
+      list(columns = "2032 Organic Fee per EFTSL", color = "#fff2cc"),
+      list(columns = "2032 Strategy Fee per EFTSL", color = "#cceeff"),
+      list(columns = "Difference 2025 to Strategy", color = "#d4ffcc"),
+      list(columns = "Difference Organic to Strategy", color = "#ccffcc")
+    )
+    
+    dt <- DT::datatable(
+      high_demand_impact, 
+      caption = htmltools::tags$caption(
+        style = "caption-side: top; text-align: left; color: #333; font-weight: bold; font-size: 16px; margin-bottom: 10px;",
+        paste("High Demand Fee Increases -", unique_course_codes, "unique course codes affected")
+      ),
+      options = list(pageLength = 25, scrollX = TRUE),
+      filter = 'top', rownames = FALSE
+    )
+    
+    for (style in column_styles) {
+      dt <- dt %>% DT::formatStyle(style$columns, backgroundColor = style$color)
+    }
+    
+    dt
+  })
+  
+  output$export_faculty_analysis <- downloadHandler(
+    filename = function() paste0("faculty_analysis_", Sys.Date(), ".xlsx"),
+    content = function(file) {
+      library(openxlsx)
+      
+      current_data <- processed_data()
+      organic_data <- organic_2032_data()
+      
+      managing_export <- create_faculty_summary(current_data, organic_data, "gbl_managing_degree_faculty")
+      teaching_export <- create_faculty_summary(current_data, organic_data, "lu_teaching_faculty", filter_na = TRUE)
+      
+      wb <- createWorkbook()
+      
+      addWorksheet(wb, "Managing Faculty")
+      writeData(wb, "Managing Faculty", managing_export)
+      addStyle(wb, "Managing Faculty", 
+               style = createStyle(textDecoration = "bold"), 
+               rows = 1, cols = 1:ncol(managing_export))
+      
+      addWorksheet(wb, "Teaching Faculty")
+      writeData(wb, "Teaching Faculty", teaching_export)
+      addStyle(wb, "Teaching Faculty", 
+               style = createStyle(textDecoration = "bold"), 
+               rows = 1, cols = 1:ncol(teaching_export))
+      
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  
+}
+
+# Run the app
+shinyApp(ui = ui, server = server)
+
